@@ -1,0 +1,379 @@
+name: Build RJ Movie APK (Ad-Free + MovieBox Rust)
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.7' }
+      - uses: android-actions/setup-android@v3
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Build Rust Movie Engine (JNI)
+        run: |
+          mkdir -p rust_engine/src app/src/main/jniLibs/arm64-v8a
+          cat > rust_engine/Cargo.toml <<'EOF'
+          [package]
+          name = "rj_engine"
+          version = "1.0.0"
+          edition = "2021"
+
+          [lib]
+          crate-type = ["cdylib"]
+
+          [dependencies]
+          serde_json = "1"
+          ureq = { version = "2", features = ["json"] }
+
+          [profile.release]
+          opt-level = "z"
+          lto = true
+          strip = true
+          EOF
+
+          cat > rust_engine/src/lib.rs <<'EOF'
+          use serde_json::json;
+          use std::ffi::{CStr, CString};
+          use std::os::raw::c_char;
+
+          fn demo_catalog() -> String {
+              json!({
+                  "movies": [
+                      {
+                          "id": "1",
+                          "title": "Sintel",
+                          "year": "2010",
+                          "distributor": "MovieBox",
+                          "league": "Featured",
+                          "description": "Ad-free Rust engine catalog. Connect your MovieBox-Tui source or endpoint.",
+                          "poster": "https://upload.wikimedia.org/wikipedia/commons/thumb/8/8f/Sintel_poster.jpg/400px-Sintel_poster.jpg",
+                          "url": "https://media.w3.org/2010/05/sintel/trailer.mp4",
+                          "sources": [
+                              {"label": "Auto HD", "url": "https://media.w3.org/2010/05/sintel/trailer.mp4"}
+                          ],
+                          "captions": []
+                      },
+                      {
+                          "id": "2",
+                          "title": "Big Buck Bunny",
+                          "year": "2008",
+                          "distributor": "MovieBox",
+                          "league": "Trending",
+                          "description": "Direct ExoPlayer playback with resume support.",
+                          "poster": "https://upload.wikimedia.org/wikipedia/commons/thumb/c/c5/Big_buck_bunny_poster_big.jpg/400px-Big_buck_bunny_poster_big.jpg",
+                          "url": "https://media.w3.org/2010/05/bunny/trailer.mp4",
+                          "sources": [
+                              {"label": "1080p", "url": "https://media.w3.org/2010/05/bunny/trailer.mp4"}
+                          ],
+                          "captions": []
+                      }
+                  ]
+              }).to_string()
+          }
+
+          fn fetch_url(url: &str) -> String {
+              match ureq::get(url).call() {
+                  Ok(r) => r.into_string().unwrap_or_else(|_| demo_catalog()),
+                  Err(_) => demo_catalog(),
+              }
+          }
+
+          #[no_mangle]
+          pub extern "system" fn Java_com_rj_movie_RustEngine_fetchCatalog(
+              _env: *mut std::ffi::c_void,
+              _cls: *mut std::ffi::c_void,
+              endpoint: *const c_char,
+          ) -> *mut c_char {
+              let ep = unsafe { CStr::from_ptr(endpoint) }.to_string_lossy();
+              let out = if ep.trim().starts_with("http") {
+                  fetch_url(ep.trim())
+              } else {
+                  demo_catalog()
+              };
+              CString::new(out).unwrap().into_raw()
+          }
+          EOF
+
+          NDK_HOME="${ANDROID_NDK_HOME:-$ANDROID_HOME/ndk/$(ls $ANDROID_HOME/ndk | tail -n 1)}"
+          export ANDROID_NDK_HOME="$NDK_HOME"
+          (cd rust_engine && cargo ndk -t arm64-v8a -o ../app/src/main/jniLibs build --release)
+
+      - name: Check MovieBox-Tui source availability
+        run: |
+          if [ -d "MovieBox-Tui" ]; then
+            echo "Found local MovieBox-Tui source"
+          else
+            git clone --depth 1 https://github.com/mesamirh/MovieBox-Tui.git moviebox_ref || true
+          fi
+
+      - name: Android Project Setup (Ad-Free)
+        run: |
+          mkdir -p app/src/main/java/com/rj/movie app/src/main/assets app/src/main/res/drawable
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = 'RJMovie'
+          include ':app'
+          EOF
+          echo 'android.useAndroidX=true' > gradle.properties
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+            namespace 'com.rj.movie'
+            compileSdk 34
+            defaultConfig {
+              applicationId 'com.rj.movie'
+              minSdk 24
+              targetSdk 34
+              versionCode 3
+              versionName '3.0-adfree'
+              ndk { abiFilters 'arm64-v8a' }
+            }
+            compileOptions { sourceCompatibility 17; targetCompatibility 17 }
+          }
+          dependencies {
+            implementation 'androidx.media3:media3-exoplayer:1.4.1'
+            implementation 'androidx.media3:media3-exoplayer-hls:1.4.1'
+            implementation 'androidx.media3:media3-ui:1.4.1'
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <application android:label="RJ Movie" android:usesCleartextTraffic="true"
+              android:theme="@android:style/Theme.Material.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true"
+                android:configChanges="orientation|screenSize|keyboardHidden">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <activity android:name=".PlayerActivity" android:screenOrientation="sensorLandscape"
+                android:configChanges="orientation|screenSize|keyboardHidden"
+                android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen"/>
+            </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/rj/movie/RustEngine.java <<'EOF'
+          package com.rj.movie;
+          public class RustEngine {
+            static { System.loadLibrary("rj_engine"); }
+            public static native String fetchCatalog(String endpoint);
+          }
+          EOF
+
+          cat > app/src/main/java/com/rj/movie/MainActivity.java <<'EOF'
+          package com.rj.movie;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.os.Bundle;
+          import android.webkit.*;
+          import org.json.JSONObject;
+
+          public class MainActivity extends Activity {
+            WebView web;
+            public void onCreate(Bundle b) {
+              super.onCreate(b);
+              web = new WebView(this);
+              web.setBackgroundColor(0xFF06040A);
+              web.getSettings().setJavaScriptEnabled(true);
+              web.getSettings().setDomStorageEnabled(true);
+              web.addJavascriptInterface(this, "N");
+              web.loadUrl("file:///android_asset/index.html");
+              setContentView(web);
+            }
+            @JavascriptInterface public void load(String endpoint) {
+              new Thread(() -> {
+                String res = RustEngine.fetchCatalog(endpoint == null ? "" : endpoint);
+                String js = "onData(" + JSONObject.quote(res) + ")";
+                runOnUiThread(() -> web.evaluateJavascript(js, null));
+              }).start();
+            }
+            @JavascriptInterface public void play(String id, String url, String cap) {
+              Intent i = new Intent(this, PlayerActivity.class);
+              i.putExtra("id", id);
+              i.putExtra("url", url);
+              i.putExtra("cap", cap == null ? "" : cap);
+              startActivity(i);
+            }
+            @JavascriptInterface public long pos(String id) {
+              return getSharedPreferences("rj", 0).getLong(id, 0);
+            }
+            protected void onResume() {
+              super.onResume();
+              web.evaluateJavascript("window.render&&render()", null);
+            }
+            public void onBackPressed() {
+              web.evaluateJavascript("back()", r -> { if (!"true".equals(r)) finish(); });
+            }
+          }
+          EOF
+
+          cat > app/src/main/java/com/rj/movie/PlayerActivity.java <<'EOF'
+          package com.rj.movie;
+          import android.app.Activity;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.view.WindowManager;
+          import android.widget.Toast;
+          import androidx.media3.common.*;
+          import androidx.media3.exoplayer.ExoPlayer;
+          import androidx.media3.ui.PlayerView;
+          import java.util.Collections;
+
+          public class PlayerActivity extends Activity {
+            ExoPlayer p;
+            String url, id, cap;
+            long resume;
+            boolean done;
+
+            public void onCreate(Bundle b) {
+              super.onCreate(b);
+              url = getIntent().getStringExtra("url");
+              id = getIntent().getStringExtra("id");
+              cap = getIntent().getStringExtra("cap");
+              if (url == null || url.isEmpty()) { finish(); return; }
+              resume = getSharedPreferences("rj", 0).getLong(id, 0);
+              getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+
+              PlayerView v = new PlayerView(this);
+              setContentView(v);
+              p = new ExoPlayer.Builder(this).build();
+              v.setPlayer(p);
+
+              MediaItem.Builder mb = new MediaItem.Builder().setUri(url);
+              if (cap != null && !cap.isEmpty()) {
+                String mime = cap.endsWith(".srt") ? MimeTypes.APPLICATION_SUBRIP : MimeTypes.TEXT_VTT;
+                MediaItem.SubtitleConfiguration sub = new MediaItem.SubtitleConfiguration.Builder(Uri.parse(cap))
+                  .setMimeType(mime).setSelectionFlags(C.SELECTION_FLAG_DEFAULT).build();
+                mb.setSubtitleConfigurations(Collections.singletonList(sub));
+              }
+
+              p.addListener(new Player.Listener() {
+                public void onPlaybackStateChanged(int s) {
+                  if (s == Player.STATE_ENDED) { done = true; save(); finish(); }
+                }
+                public void onPlayerError(PlaybackException e) {
+                  Toast.makeText(PlayerActivity.this, "Playback error", Toast.LENGTH_LONG).show();
+                }
+              });
+
+              p.setMediaItem(mb.build(), resume);
+              p.prepare();
+              p.play();
+            }
+            void save() {
+              if (p != null && p.getMediaItemCount() > 0) resume = p.getCurrentPosition();
+              getSharedPreferences("rj", 0).edit().putLong(id, done ? 0 : resume).apply();
+            }
+            protected void onStop() { save(); if (p != null) p.pause(); super.onStop(); }
+            protected void onDestroy() { if (p != null) p.release(); super.onDestroy(); }
+          }
+          EOF
+
+          cat > app/src/main/assets/index.html <<'EOF'
+          <!doctype html><meta charset="utf-8">
+          <meta name="viewport" content="width=device-width,initial-scale=1">
+          <style>
+          *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+          body{margin:0;background:#06040a;color:#f5f3ff;font-family:system-ui,-apple-system,sans-serif;padding-bottom:40px}
+          header{position:sticky;top:0;z-index:10;display:flex;gap:8px;align-items:center;padding:12px 14px;background:rgba(6,4,10,.82);backdrop-filter:blur(16px);border-bottom:1px solid rgba(139,92,246,.2)}
+          header b{color:#a78bfa;font:900 20px monospace}
+          input{flex:1;min-width:0;background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.12);border-radius:10px;padding:8px 12px;color:#fff;font-size:14px;outline:0}
+          .chips{display:flex;gap:8px;overflow-x:auto;padding:10px 14px;scrollbar-width:none}
+          .chip{flex:0 0 auto;padding:6px 14px;border-radius:99px;font-size:12px;background:rgba(255,255,255,.07);color:#ddd}
+          .chip.on{background:#7c3aed;color:#fff}
+          h2{font-size:16px;margin:20px 14px 10px}
+          .row{display:flex;gap:12px;overflow-x:auto;padding:0 14px;scrollbar-width:none}
+          .card{flex:0 0 120px;height:180px;border-radius:12px;background:#160b2e center/cover;display:flex;align-items:flex-end;overflow:hidden;border:1px solid rgba(255,255,255,.08)}
+          .card span{width:100%;padding:8px;font-size:12px;font-weight:600;background:linear-gradient(transparent,rgba(0,0,0,.92))}
+          .hero{height:50vh;background:#1b0b3a center/cover;display:flex;align-items:flex-end}
+          .hero div{width:100%;padding:70px 16px 16px;background:linear-gradient(transparent,#06040a 84%)}
+          .hero h1{margin:0 0 6px;font-size:28px}
+          .meta{font-size:12px;color:#c4b5fd;margin-bottom:12px}
+          button{color:#fff;border-radius:10px;padding:10px 16px;font-size:13px;font-weight:600;border:0;background:rgba(139,92,246,.22)}
+          .play{background:#7c3aed}
+          #info{display:none;position:fixed;inset:0;z-index:20;overflow:auto;background:#06040a;padding-bottom:40px}
+          .pad{padding:0 16px}
+          .opts{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
+          .opt{padding:7px 12px;border-radius:8px;background:rgba(255,255,255,.08);font-size:12px}
+          .opt.on{background:#6d28d9}
+          p{line-height:1.55;color:#bbb;font-size:14px}
+          </style>
+          <header><b>RJ</b><input id="q" placeholder="Search title or league..." oninput="render()"><button onclick="openSrc()">Source</button></header>
+          <div id="distBar" class="chips"></div>
+          <main id="m"><p class="pad">Loading catalog...</p></main>
+          <div id="info"></div>
+          <script>
+          let all=[], list=JSON.parse(localStorage.list||'[]'), curDist='All', selSrc=0, selCap=-1;
+          const $=i=>document.getElementById(i);
+          const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
+          const bg=x=>x.poster?`style="background-image:url('${esc(encodeURI(x.poster))}')"`:'';
+          function parse(t){
+            const j=JSON.parse(t);
+            const arr=Array.isArray(j)?j:j.movies||j.data||j.results||[];
+            return arr.map((x,i)=>({
+              ...x,
+              id:String(x.id||i+1),
+              title:x.title||x.name||'Untitled',
+              distributor:x.distributor||x.provider||'MovieBox',
+              league:x.league||x.category||'Movies',
+              sources:Array.isArray(x.sources)&&x.sources.length?x.sources:[{label:'Default',url:x.url||''}],
+              captions:Array.isArray(x.captions)?x.captions:[]
+            }));
+          }
+          function onData(t){try{all=parse(t);localStorage.cache=t;render();}catch(e){}}
+          function render(){
+            if(!all.length)return;
+            const dists=['All',...new Set(all.map(x=>x.distributor))];
+            $('distBar').innerHTML=dists.map(d=>`<div class="chip ${curDist===d?'on':''}" onclick="curDist='${esc(d)}';render()">${esc(d)}</div>`).join('');
+            const base=curDist==='All'?all:all.filter(x=>x.distributor===curDist);
+            const q=$('q').value.trim().toLowerCase();
+            if(q){const f=base.filter(x=>x.title.toLowerCase().includes(q)||x.league.toLowerCase().includes(q));$('m').innerHTML=row('Search',f)||'<p class="pad">Not found</p>';return;}
+            const hero=base[0]||all[0];
+            let h=`<div class="hero" ${bg(hero)}><div><h1>${esc(hero.title)}</h1><div class="meta">${esc(hero.year||'')} • ${esc(hero.distributor)} • ${esc(hero.league)}</div><button class="play" onclick="quickPlay(${all.indexOf(hero)})">▶ Play</button> <button onclick="open_(${all.indexOf(hero)})">Details</button></div></div>`;
+            h+=row('Continue Watching',base.filter(x=>N.pos(x.id)>0));
+            h+=row('My List',base.filter(x=>list.includes(x.id)));
+            [...new Set(base.map(x=>x.league))].forEach(l=>h+=row(l,base.filter(x=>x.league===l)));
+            $('m').innerHTML=h;
+          }
+          function row(n,a){return a.length?`<h2>${esc(n)}</h2><div class="row">`+a.map(x=>`<div class="card" ${bg(x)} onclick="open_(${all.indexOf(x)})"><span>${esc(x.title)}</span></div>`).join('')+'</div>':'';}
+          function quickPlay(i){const x=all[i];N.play(x.id,x.sources[0].url,x.captions[0]?.url||'');}
+          function open_(i){selSrc=0;selCap=all[i].captions.length?0:-1;drawInfo(i);$('info').style.display='block';}
+          function drawInfo(i){
+            const x=all[i];
+            const srcBtns=x.sources.map((s,idx)=>`<div class="opt ${selSrc===idx?'on':''}" onclick="selSrc=${idx};drawInfo(${i})">${esc(s.label||'Server '+(idx+1))}</div>`).join('');
+            const capBtns=`<div class="opt ${selCap===-1?'on':''}" onclick="selCap=-1;drawInfo(${i})">Off</div>`+x.captions.map((c,idx)=>`<div class="opt ${selCap===idx?'on':''}" onclick="selCap=${idx};drawInfo(${i})">${esc(c.lang||'Sub '+(idx+1))}</div>`).join('');
+            $('info').innerHTML=`<div class="hero" ${bg(x)}><div><h1>${esc(x.title)}</h1><div class="meta">${esc(x.year||'')} • ${esc(x.distributor)} • ${esc(x.league)}</div></div></div>
+            <div class="pad"><button class="play" onclick="N.play('${esc(x.id)}','${esc(x.sources[selSrc].url)}','${esc(selCap>=0?x.captions[selCap].url:'')}')">▶ ${N.pos(x.id)>0?'Resume':'Play'}</button>
+            <button onclick="mine(${i})">${list.includes(x.id)?'✓ Saved':'+ My List'}</button>
+            <p>${esc(x.description||'')}</p><h3>Quality / Server</h3><div class="opts">${srcBtns}</div><h3>Captions</h3><div class="opts">${capBtns}</div></div>`;
+          }
+          function mine(i){const id=all[i].id;list=list.includes(id)?list.filter(v=>v!==id):[...list,id];localStorage.list=JSON.stringify(list);drawInfo(i);render();}
+          function openSrc(){const ep=prompt('Catalog JSON URL (leave blank for demo):',localStorage.ep||'');if(ep===null)return;localStorage.ep=ep.trim();N.load(localStorage.ep);}
+          function back(){if($('info').style.display==='block'){$('info').style.display='none';return true;}return false;}
+          try{if(localStorage.cache){all=parse(localStorage.cache);render();}}catch(e){}
+          N.load(localStorage.ep||'');
+          </script>
+          EOF
+
+      - name: Build APK
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RJ-Movie-AdFree-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
